@@ -13,7 +13,7 @@ if [[ $# == 1 && $1 == --check ]]; then
 fi
 launch=no
 if [[ ${1:-} == --launch ]]; then launch=yes; shift; fi
-(( $# >= 1 && $# <= 2 )) || fail '需要一张或两张 4×4 透明动作图。用法 bash build.sh [--launch] main.png [partner.png]'
+(( $# >= 1 && $# <= 3 )) || fail '需要 1–2 张 4×4 透明动作图（可选第 3 张 2×2 亲亲互动图）。用法 bash build.sh [--launch] main.png [partner.png] [kiss.png]'
 for sheet in "$@"; do
   [[ -f "$sheet" && -r "$sheet" && -s "$sheet" ]] || fail "动作图不存在、为空或不可读：$sheet"
 done
@@ -32,11 +32,13 @@ cat > "$app/Contents/Info.plist" <<'PLIST'
 </dict></plist>
 PLIST
 swiftc "$(dirname "$0")/main.swift" -o "$bin"
-i=0
-for sheet in "$@"; do
-  "$bin" --normalize "$sheet" "$app/Contents/Resources/pet$i.png"
-  i=$((i+1))
-done
+"$bin" --normalize "$1" "$app/Contents/Resources/pet0.png"
+if (( $# >= 2 )); then
+  "$bin" --normalize "$2" "$app/Contents/Resources/pet1.png"
+fi
+if (( $# == 3 )); then
+  cp "$3" "$app/Contents/Resources/kiss.png"
+fi
 codesign --force --sign - "$app"
 "$bin" --test
 codesign --verify --strict "$app"

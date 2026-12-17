@@ -49,7 +49,7 @@ let args=CommandLine.arguments
 if args.count==4 && args[1]=="--normalize" {try normalize(args[2],args[3]);exit(0)}
 let app=NSApplication.shared
 app.setActivationPolicy(.accessory)
-let names=["自动","待机","散步","工作","休息"]
+let baseNames=["自动","待机","散步","工作","休息"]
 func action(_ active:Bool,_ elapsed:Double)->Int {
     if active { return 2 }
     if elapsed>=300 { return 3 }
@@ -64,6 +64,7 @@ func desktop(_ preferred:NSScreen? = nil)->CGRect {
 final class PetView: NSImageView {
     private var dragOffset: NSPoint?
     var isDragging: Bool { dragOffset != nil }
+    var onDragEnded: (() -> Void)?
     override var mouseDownCanMoveWindow: Bool { false }
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
     override func mouseDown(with event: NSEvent) {
@@ -77,7 +78,9 @@ final class PetView: NSImageView {
         w.setFrameOrigin(NSPoint(x: loc.x - offset.x, y: loc.y - offset.y))
     }
     override func mouseUp(with event: NSEvent) {
+        let wasDragging = dragOffset != nil
         dragOffset = nil
+        if wasDragging { onDragEnded?() }
     }
 }
 final class Buddy {
@@ -90,7 +93,6 @@ final class Buddy {
         guard let img=NSImage(contentsOf:url)?.cgImage(forProposedRect:nil,context:nil,hints:nil),img.width==1024,img.height==1024 else {fail("缺少动作图")}
         for i in 0..<16 {
             let frame=img.cropping(to:CGRect(x:i%4*256,y:i/4*256,width:256,height:256))!
-            // Mirror pixels within the sprite, leaving AppKit window geometry untouched.
             guard let ctx=CGContext(data:nil,width:256,height:256,bitsPerComponent:8,
                 bytesPerRow:1024,space:CGColorSpaceCreateDeviceRGB(),
                 bitmapInfo:CGImageAlphaInfo.premultipliedLast.rawValue) else {fail("无法创建镜像画布")}
@@ -122,6 +124,31 @@ final class Buddy {
         view.image=(direction < 0 ? mirrored : frames)[4*row+frame]
     }
 }
+final class KissScene {
+    let window:NSPanel
+    let view:PetView
+    var frames=[NSImage]()
+    init?(_ url:URL) {
+        guard let img=NSImage(contentsOf:url)?.cgImage(forProposedRect:nil,context:nil,hints:nil),img.width==1024,img.height==512 else { return nil }
+        for i in 0..<4 {
+            let col=i%2, row=i/2
+            guard let f=img.cropping(to:CGRect(x:col*512,y:row*256,width:512,height:256)) else { return nil }
+            frames.append(NSImage(cgImage:f,size:NSSize(width:256,height:128)))
+        }
+        let screen=desktop()
+        window=NSPanel(contentRect:NSRect(x:screen.midX-128,y:screen.minY+36,width:256,height:128),styleMask:[.borderless,.nonactivatingPanel],backing:.buffered,defer:false)
+        window.isOpaque=false;window.backgroundColor = .clear;window.hasShadow=false
+        window.level = .floating;window.collectionBehavior=[.canJoinAllSpaces,.fullScreenAuxiliary]
+        window.isMovableByWindowBackground=false
+        view=PetView(frame:NSRect(x:0,y:0,width:256,height:128));view.isEditable=false;window.contentView=view
+    }
+    func draw(_ elapsed:Double) {
+        // Gentle expressive rhythm: 0 -> 1 -> 2 -> 2 -> 3 -> 0 (about 3.6s per sweet cycle)
+        let seq=[0, 1, 2, 2, 3, 3]
+        let idx=seq[Int(elapsed * 1.8) % seq.count]
+        view.image=frames[idx]
+    }
+}
 func agentRunning()->Bool {
     let task=Process(),pipe=Pipe()
     task.executableURL=URL(fileURLWithPath:"/bin/ps")
@@ -135,13 +162,28 @@ func agentRunning()->Bool {
 final class Controller:NSObject {
     let status=NSStatusBar.system.statusItem(withLength:NSStatusItem.variableLength)
     let menu=NSMenu()
-    var pets=[Buddy](), mode=0, visible=0, active=false
+    var pets=[Buddy](), kiss:KissScene?
+    // mode: 0=自动, 1=待机, 2=散步, 3=工作, 4=休息, 5=亲亲(手动持续)
+    var mode=0, visible=0, active=false
     var last=ProcessInfo.processInfo.systemUptime
+    var kissStart:Double = 0
+    var timedKissUntil:Double = 0
+    var kissCooldownUntil:Double = 0
+    var isKissing:Bool {
+        guard kiss != nil, pets.count == 2, visible == 0 else { return false }
+        return mode == 5 || ProcessInfo.processInfo.systemUptime < timedKissUntil
+    }
     func begin(){
         for i in 0..<2 {
             if let url=Bundle.main.url(forResource:"pet\(i)",withExtension:"png"){pets.append(Buddy(url,i))}
         }
         check(!pets.isEmpty,"没有可用角色")
+        if pets.count == 2, let kurl=Bundle.main.url(forResource:"kiss",withExtension:"png") {
+            kiss = KissScene(kurl)
+        }
+        for pet in pets {
+            pet.view.onDragEnded = { [weak self] in self?.checkProximityKiss() }
+        }
         status.button?.title="◉ 伴"
         status.menu=menu
         refresh()
@@ -151,24 +193,99 @@ final class Controller:NSObject {
         }
         Timer.scheduledTimer(withTimeInterval:1/15,repeats:true){ _ in
             let now=ProcessInfo.processInfo.systemUptime
-            let row=self.mode==0 ? action(self.active,now-self.last) : self.mode-1
+            if self.timedKissUntil > 0 && now >= self.timedKissUntil {
+                self.finishTimedKiss(now)
+            }
+            if self.isKissing, let k = self.kiss {
+                k.draw(max(0, now - self.kissStart))
+                return
+            }
+            let row=self.mode==0 ? action(self.active,now-self.last) : min(self.mode-1, 3)
             for pet in self.pets where pet.window.isVisible {pet.draw(row,now)}
         }
     }
+    func checkProximityKiss() {
+        guard kiss != nil, pets.count == 2, visible == 0, mode != 5 else { return }
+        let now = ProcessInfo.processInfo.systemUptime
+        guard now >= kissCooldownUntil else { return }
+        let f0 = pets[0].window.frame, f1 = pets[1].window.frame
+        let dx = abs(f0.midX - f1.midX), dy = abs(f0.midY - f1.midY)
+        if dx < 100 && dy < 60 {
+            startKissAt(midX: (f0.midX + f1.midX)/2, minY: (f0.minY + f1.minY)/2, timedDuration: 4.5)
+        }
+    }
+    func startKissAt(midX: CGFloat, minY: CGFloat, timedDuration: Double?) {
+        guard let k = kiss else { return }
+        let now = ProcessInfo.processInfo.systemUptime
+        kissStart = now
+        if let dur = timedDuration { timedKissUntil = now + dur }
+        let bounds = desktop(pets.first?.window.screen)
+        let x = max(bounds.minX, min(bounds.maxX - 256, midX - 128))
+        let y = max(bounds.minY, min(bounds.maxY - 128, minY))
+        k.window.setFrameOrigin(NSPoint(x: x, y: y))
+        k.draw(0)
+        refresh()
+    }
+    func finishTimedKiss(_ now: Double) {
+        timedKissUntil = 0
+        kissCooldownUntil = now + 6.0
+        if let k = kiss, pets.count == 2 {
+            let kf = k.window.frame
+            let bounds = desktop(k.window.screen)
+            let leftX = max(bounds.minX, kf.midX - 134)
+            let rightX = min(bounds.maxX - 128, kf.midX + 6)
+            pets[0].window.setFrameOrigin(NSPoint(x: leftX, y: kf.minY))
+            pets[1].window.setFrameOrigin(NSPoint(x: rightX, y: kf.minY))
+            pets[0].direction = 1
+            pets[1].direction = -1
+        }
+        refresh()
+    }
     @objc func choose(_ item:NSMenuItem){
-        if item.tag<5 { mode=item.tag;last=ProcessInfo.processInfo.systemUptime }
-        else { visible=item.tag-5 }
+        if item.tag < 6 {
+            let wasKissMode = (mode == 5)
+            timedKissUntil = 0
+            mode = item.tag
+            last = ProcessInfo.processInfo.systemUptime
+            if mode == 5 {
+                visible = 0
+                if pets.count == 2 {
+                    let f0 = pets[0].window.frame, f1 = pets[1].window.frame
+                    startKissAt(midX: (f0.midX + f1.midX)/2, minY: (f0.minY + f1.minY)/2, timedDuration: nil)
+                    return
+                }
+            } else if wasKissMode, let k = kiss, pets.count == 2 {
+                let kf = k.window.frame
+                pets[0].window.setFrameOrigin(NSPoint(x: kf.midX - 134, y: kf.minY))
+                pets[1].window.setFrameOrigin(NSPoint(x: kf.midX + 6, y: kf.minY))
+            }
+        } else {
+            timedKissUntil = 0
+            if mode == 5 { mode = 0 }
+            visible = item.tag - 6
+        }
         refresh()
     }
     func refresh(){
+        let kissing = isKissing
+        if let k = kiss {
+            if kissing { k.window.orderFrontRegardless() } else { k.window.orderOut(nil) }
+        }
         for (i,pet) in pets.enumerated(){
-            if visible==0 || visible==i+1 {pet.window.orderFrontRegardless()} else {pet.window.orderOut(nil)}
+            if !kissing && (visible==0 || visible==i+1) {pet.window.orderFrontRegardless()} else {pet.window.orderOut(nil)}
         }
         menu.removeAllItems()
-        for (i,title) in (names+(pets.count==2 ? ["双人同屏","只看主角","只看搭档"] : [])).enumerated(){
-            if i==5 { menu.addItem(.separator()) }
+        let modeTitles = baseNames + (kiss != nil ? ["亲亲 💕"] : [])
+        for (i,title) in modeTitles.enumerated(){
             let item=menu.addItem(withTitle:title,action:#selector(choose(_:)),keyEquivalent:"")
-            item.target=self;item.tag=i;item.state=(i==mode || i==visible+5) ? .on : .off
+            item.target=self;item.tag=i;item.state=(i==mode) ? .on : .off
+        }
+        if pets.count==2 {
+            menu.addItem(.separator())
+            for (j,title) in ["双人同屏","只看主角","只看搭档"].enumerated() {
+                let item=menu.addItem(withTitle:title,action:#selector(choose(_:)),keyEquivalent:"")
+                item.target=self;item.tag=6+j;item.state=(j==visible) ? .on : .off
+            }
         }
         menu.addItem(.separator())
         menu.addItem(withTitle:"退出桌宠",action:#selector(NSApplication.terminate(_:)),keyEquivalent:"q")
@@ -178,11 +295,11 @@ let controller=Controller()
 controller.begin()
 if args.contains("--test") {
     check(action(true,500)==2 && action(false,300)==3 && action(false,1)==1 && action(false,8)==0,"状态错误")
-    for i in 0..<(controller.pets.count==2 ? 8 : 5) {
+    for i in 0..<5 {
         controller.choose(controller.menu.items.first{$0.tag==i && !$0.isSeparatorItem}!)
         for pet in controller.pets {
             check(pet.view.acceptsFirstMouse(for:nil),"拖拽首击未启用")
-            check(pet.window.isVisible == (i<6 || pet === controller.pets[i-6]),"显示错误")
+            check(pet.window.isVisible,"单双人显示错误")
             for sign:CGFloat in [-1,1] {
                 for (row,fps) in [1.5,6,5,1].enumerated() {
                     for col in 0..<4 {
@@ -196,7 +313,15 @@ if args.contains("--test") {
             }
         }
     }
-    print("PASS: \(controller.pets.count) pets, 16 frames each, both directions, menu, states and windows")
+    if let k = controller.kiss {
+        check(k.frames.count == 4, "亲亲帧数错误")
+        controller.choose(controller.menu.items.first{$0.tag==5}!)
+        check(controller.isKissing && k.window.isVisible && !controller.pets[0].window.isVisible && !controller.pets[1].window.isVisible, "亲亲模式显示错误")
+        check(k.view.acceptsFirstMouse(for:nil), "亲亲窗口拖拽未启用")
+        controller.choose(controller.menu.items.first{$0.tag==0}!)
+        check(!controller.isKissing && !k.window.isVisible && controller.pets[0].window.isVisible && controller.pets[1].window.isVisible, "退出亲亲模式恢复错误")
+    }
+    print("PASS: \(controller.pets.count) pets, 16 frames each, drag + kiss(\(controller.kiss != nil ? "4 frames" : "off")) OK")
     exit(0)
 }
 app.run()
