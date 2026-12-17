@@ -7,3 +7,6 @@ PetMe-build.*/
 .DS_Store
 
 *.webp
+
+!docs/
+!docs/*.png
