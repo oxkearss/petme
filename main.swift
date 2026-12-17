@@ -61,9 +61,28 @@ func desktop(_ preferred:NSScreen? = nil)->CGRect {
     }
     return screen.visibleFrame
 }
+final class PetView: NSImageView {
+    private var dragOffset: NSPoint?
+    var isDragging: Bool { dragOffset != nil }
+    override var mouseDownCanMoveWindow: Bool { false }
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+    override func mouseDown(with event: NSEvent) {
+        guard let w = window else { return }
+        let loc = NSEvent.mouseLocation
+        dragOffset = NSPoint(x: loc.x - w.frame.origin.x, y: loc.y - w.frame.origin.y)
+    }
+    override func mouseDragged(with event: NSEvent) {
+        guard let w = window, let offset = dragOffset else { return }
+        let loc = NSEvent.mouseLocation
+        w.setFrameOrigin(NSPoint(x: loc.x - offset.x, y: loc.y - offset.y))
+    }
+    override func mouseUp(with event: NSEvent) {
+        dragOffset = nil
+    }
+}
 final class Buddy {
     let window:NSPanel
-    let view:NSImageView
+    let view:PetView
     var frames=[NSImage]()
     var mirrored=[NSImage]()
     var direction:CGFloat
@@ -87,12 +106,12 @@ final class Buddy {
         window=NSPanel(contentRect:NSRect(x:screen.midX-148+CGFloat(index*168),y:screen.minY+36,width:128,height:128),styleMask:[.borderless,.nonactivatingPanel],backing:.buffered,defer:false)
         window.isOpaque=false;window.backgroundColor = .clear;window.hasShadow=false
         window.level = .floating;window.collectionBehavior=[.canJoinAllSpaces,.fullScreenAuxiliary]
-        window.isMovableByWindowBackground=true
-        view=NSImageView(frame:NSRect(x:0,y:0,width:128,height:128));window.contentView=view
+        window.isMovableByWindowBackground=false
+        view=PetView(frame:NSRect(x:0,y:0,width:128,height:128));view.isEditable=false;window.contentView=view
     }
     func draw(_ row:Int,_ time:Double){
         let frame=Int(time*[1.5,6,5,1][row])%4
-        if row==1 && NSEvent.pressedMouseButtons==0 {
+        if row==1 && !view.isDragging && NSEvent.pressedMouseButtons==0 {
             let bounds=desktop(window.screen)
             var p=window.frame.origin
             if p.x<=bounds.minX {direction=1}
@@ -162,6 +181,7 @@ if args.contains("--test") {
     for i in 0..<(controller.pets.count==2 ? 8 : 5) {
         controller.choose(controller.menu.items.first{$0.tag==i && !$0.isSeparatorItem}!)
         for pet in controller.pets {
+            check(pet.view.acceptsFirstMouse(for:nil),"拖拽首击未启用")
             check(pet.window.isVisible == (i<6 || pet === controller.pets[i-6]),"显示错误")
             for sign:CGFloat in [-1,1] {
                 for (row,fps) in [1.5,6,5,1].enumerated() {
