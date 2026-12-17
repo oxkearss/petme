@@ -1,0 +1,9 @@
+PetMe-build.*/
+*.png
+*.jpg
+*.jpeg
+*.heic
+*.app/
+.DS_Store
+
+*.webp
